@@ -7,7 +7,10 @@ import settings from './app/js/settings.js';
 import jscc from 'rollup-plugin-jscc';
 import eslintPlugin from 'vite-plugin-eslint';
 import { VitePluginRadar } from 'vite-plugin-radar';
-import glob from 'fast-glob';
+import { globSync } from 'tinyglobby';
+import { resolveBrand, logoSvg, defaultLogo } from './app/js/utils/brand.js';
+import { brandCss, brandTokens, writeBrandAssets, stripFontImports, fontFile } from './scripts/branding.mjs';
+import { ensureECharts } from './scripts/build-echarts.mjs';
 
 const buildTimestamp = Date.now();
 
@@ -22,8 +25,11 @@ const buildTimestamp = Date.now();
 //
 // Build outputs
 // ─────────────
-//  dist/banner.html  ← injectInitToBody()       prepends css/init.css + js/init.js
+//  dist/banner.html  ← injectInitToBody()       prepends js/jquery-fallback.js + css/init.css + js/init.js
 //                    ← injectThemeCssLinks()     prepends theme CSS <link> tags
+//
+//  dist/js/jquery-fallback.js ← emitJqueryFallback(): jQuery + Bootstrap 3 JS, each guarded
+//                       so it only runs when the page lacks it (see "CAS has no jQuery")
 //
 //  dist/head.html    ← intentionally empty of init (CAS never fetches it)
 //
@@ -41,19 +47,37 @@ const buildTimestamp = Date.now();
 //          no crossorigin attribute → loads cross-origin from the skin host without
 //          CORS headers, matching how ala-brunch delivered the script.
 //
-// Why `defer` on the injected <script>
-// ─────────────────────────────────────
-//  The CAS Thymeleaf layout loads jQuery via webjars with `defer`. Our init.js must
-//  also defer so that jQuery is available when init.js executes (avoids $ is not defined).
+// CAS has no jQuery
+// ─────────────────
+//  ala-cas-5's layout.html loads jQuery through the message keys #{webjars.jquerymin.js},
+//  jqueryui, jquerycookie and headmin. CAS 5.3 defined them (cas-server-core-web); CAS 6 does
+//  not and ala-cas-5 has them commented out, so the page gets src="webjars.jquerymin.js" (404)
+//  and no jQuery at all: its Bootstrap JS, its inline $() scripts and our init.js (jquery-i18next)
+//  all fail. That is why the brunch banner broke too after the CAS 6 upgrade.
+//  So banner.html first loads js/jquery-fallback.js: a classic, parser-blocking script (it has
+//  to run before the CAS inline scripts that follow the banner) that defines jQuery and
+//  Bootstrap only on that CAS symptom (a literal webjars.jquerymin.js script src) and only when
+//  missing. Other ALA/LA apps, and CAS once ala-cas-5 restores the keys, get a no-op, so their
+//  jQuery instance, plugins and late-loaded Bootstrap are kept.
+//  tests/e2e/cas-login.spec.js reproduces the CAS page to check both cases.
+//
+// Why `defer` on the injected init <script>
+// ──────────────────────────────────────────
+//  init.js runs after parsing, once the page's own (or the fallback) jQuery and Bootstrap and the
+//  deferred commonui application.js are in place.
 //
 // ─────────────────────────────────────────────────────────────────────────────
 
-const theme = settings.theme;
+// A theme with no app/themes/<theme> (like 'material', discontinued) builds as 'clean'
+const theme = fs.existsSync(`app/themes/${settings.theme}`) ? settings.theme : 'clean';
+if (theme !== settings.theme) console.warn(`settings.theme '${settings.theme}' is not in app/themes: using 'clean'`);
 const cleanBased = [
   'flatly', 'superhero', 'yeti', 'cosmo', 'darkly', 'paper', 'sandstone', 'simplex', 'slate'
 ].includes(theme);
 const themeAssets = cleanBased || theme === 'clean' ? 'clean' : theme;
 const baseUrl = process.env.BASE_BRANDING_URL.replace(/\/+$|^\/+/, '');
+// Logo and footer links from settings.js, already HTML-escaped (scripts/branding.mjs)
+const brand = brandTokens(settings, baseUrl);
 
 const toReplace = [
   /index\.html$/, /errorPage\.html$/, /testPage\.html$/, /testPageCas\.html$/, /testSmall\.html$/,
@@ -100,7 +124,10 @@ const rulesBase = [
   r(toReplaceOthers, '::listsURL::', settings.services.lists.url),
   r(toReplaceOthers, '::spatialURL::', settings.services.spatial.url),
   r(toReplaceOthers, '::casURL::', settings.services.cas.url),
-  r(toReplaceOthers, '::imagesURL::', settings.services.images.url)
+  r(toReplaceOthers, '::imagesURL::', settings.services.images.url),
+  // ::centralServer::, ::loginStatus::, ::loginURL::... are left in banner.html and footer.html for
+  // the ALA apps to fill at runtime; these are ours and the build fills them everywhere
+  ...['brandLogo', 'footerLogo', 'footerLogoClass', 'footerLinks', 'footerSocial', 'langMenu'].map(k => r(toReplaceOthers, `::${k}::`, brand[k]))
 ];
 
 const replacements = Object.fromEntries(
@@ -125,7 +152,7 @@ function prefixStaticUrls(html, baseUrl) {
 }
 
 function virtualGlobalCss() {
-  const cssFiles = glob.sync('app/css/*.css', { onlyFiles: true });
+  const cssFiles = globSync('app/css/*.css', { onlyFiles: true });
   const content = cssFiles.map(f => `import '/${f}';`).join('\n');
 
   return {
@@ -177,12 +204,13 @@ function injectInitToBody() {
         const cssSrc = null; //prod ? `${baseUrl}/css/init.css?v=${buildTimestamp}` : null;
         const attrs = prod ? { src, defer: true } : { type: 'module', src };
         const cssTag = cssSrc ? `<link rel="stylesheet" href="${cssSrc}">` : '';
+        const fallbackTag = `<script src="${baseUrl}/js/jquery-fallback.js?v=${buildTimestamp}"></script>`;
         const scriptTag = prod
           ? `<script src="${src}" defer></script>`
           : `<script type="module" src="${src}"></script>`;
 
         if (isBannerFragment) {
-          return cssTag + '\n' + scriptTag + '\n' + html;
+          return fallbackTag + '\n' + cssTag + '\n' + scriptTag + '\n' + html;
         }
         // Dev: inject into body-prepend of full pages
         return { html, tags: [{ tag: 'script', attrs, injectTo: 'body-prepend' }] };
@@ -191,9 +219,14 @@ function injectInitToBody() {
   };
 }
 
+// Theme CSS of banner.html (and of the local pages): css/la-tokens.css, then the Bootswatch
+// bootstrap.min.css of a clean-based theme, then the clean (or your own theme's) CSS on top of it.
 function injectThemeCssLinks(theme) {
-  const themePath = `app/themes/${theme}/css/*.css`;
-  const files = glob.sync(themePath, { onlyFiles: true });
+  const files = [
+    'css/la-tokens.css',
+    ...(cleanBased ? globSync(`app/themes/${settings.theme}/css/*.css`, { onlyFiles: true }) : []),
+    ...globSync(`app/themes/${theme}/css/*.css`, { onlyFiles: true }).sort()
+  ];
 
   return {
     name: 'inject-theme-css-links',
@@ -220,6 +253,42 @@ function injectThemeCssLinks(theme) {
           }))
         : [];
       return { html, tags: links };
+    }
+  };
+}
+
+// css/la-tokens.css, fonts/<font>/ and images/logo.svg: generated from settings.js, served by the dev server and
+// written into dist/ by the main build pass
+function brandAssets() {
+  return {
+    name: 'brand-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const url = req.url.split('?')[0];
+        if (url === '/css/la-tokens.css') {
+          res.setHeader('Content-Type', 'text/css');
+          return res.end(brandCss(settings));
+        }
+        const brand = resolveBrand(settings);
+        if (url === `/${defaultLogo}` && brand.logo === defaultLogo) {
+          res.setHeader('Content-Type', 'image/svg+xml');
+          return res.end(logoSvg(brand));
+        }
+        const font = url.match(/^\/fonts\/([\w-]+)\/([\w.-]+\.woff2)$/);
+        if (font) {
+          const f = fontFile(font[1], font[2]);
+          if (f) {
+            res.setHeader('Content-Type', 'font/woff2');
+            return res.end(fs.readFileSync(f));
+          }
+        }
+        next();
+      });
+    },
+    closeBundle() {
+      if (process.env.BUILD_INIT) return; // only the main pass
+      writeBrandAssets(settings, path.resolve(__dirname, 'dist'));
+      stripFontImports(path.resolve(__dirname, 'dist/css'));
     }
   };
 }
@@ -273,6 +342,34 @@ function generateSpatialLayout() {
   };
 }
 
+// Emit dist/js/jquery-fallback.js, loaded first by banner.html (see "CAS has no jQuery").
+// The commonui jQuery and Bootstrap 3 builds are wrapped in guards so they only run on pages
+// that lack them. A plain synchronous file (not injected markup) also works on slow connections.
+function emitJqueryFallback() {
+  const vendor = 'commonui-bs3-2019/build/js';
+  return {
+    name: 'emit-jquery-fallback',
+    apply: 'build',
+    closeBundle() {
+      if (process.env.BUILD_INIT) return; // only the main pass
+      const read = f => fs.readFileSync(path.resolve(__dirname, vendor, f), 'utf8');
+      // Only on the CAS 6 symptom (the literal message key as script src, already parsed in <head>):
+      // other apps may load jQuery/Bootstrap after the banner and must not get a second copy.
+      const js = [
+        '/* Loaded by banner.html: jQuery and Bootstrap 3 JS for CAS 6 pages, which lack them. */',
+        'if (document.querySelector(\'script[src$="webjars.jquerymin.js"]\')) {',
+        'if (!window.jQuery) {', read('jquery.min.js'), '}',
+        'if (window.jQuery && !window.jQuery.fn.collapse) {', read('bootstrap.min.js'), '}',
+        '}',
+        ''
+      ].join('\n');
+      const outDir = path.resolve(__dirname, 'dist/js');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'jquery-fallback.js'), js);
+    }
+  };
+}
+
 // Dev-only: full-reload the preview when the Spatial skin sources change. The header CSS is
 // served by vite-plugin-static-copy (outside Vite's module graph, so no automatic HMR); this
 // watches app/spatial/** and reloads so testPageSpatial.html reflects edits live.
@@ -294,19 +391,18 @@ const copyCommands = [
   { src: 'commonui-bs3-2019/build/js/*', dest: 'js' },
   { src: 'commonui-bs3-2019/build/css/*', dest: 'css' },
   { src: 'commonui-bs3-2019/build/fonts/*', dest: 'fonts' },
-  { src: 'app/assets/fonts/*', dest: 'fonts' },
   { src: 'app/assets/*', dest: '' },
   { src: `app/themes/${themeAssets}`, dest: 'app/themes/' },
+  // A bootswatch theme only brings its css, and the glyphicon urls in it are relative to the
+  // theme (../fonts/), so it needs the fonts next to its css as 'clean' has them. Both targets
+  // copy contents, so neither races the other creating app/themes/<theme>
+  ...(cleanBased ? [{ src: `app/themes/${theme}/*`, dest: `app/themes/${theme}` },
+    { src: 'app/themes/clean/fonts/*', dest: `app/themes/${theme}/fonts` }] : []),
+  // ECharts, loaded on demand by the chart widgets (app/js/widgets/charts.js)
+  { src: ensureECharts(), dest: 'js/echarts' },
   { src: 'app/assets/images/*', dest: 'images' },
   { src: 'app/assets/locales/*', dest: 'locales' }
 ];
-
-if (theme === 'material') {
-  copyCommands.push(
-    { src: 'app/themes/material/material-lite/*', dest: 'material-lite' },
-    { src: 'app/themes/material/custom-bootstrap/*', dest: 'custom-bootstrap' }
-  );
-}
 
 // Second build pass (BUILD_INIT=1): emit app/js/init.js as one standalone
 // classic IIFE bundle at the stable name js/init.js, keeping the main HTML
@@ -314,7 +410,7 @@ if (theme === 'material') {
 // to in production.
 const initLibConfig = defineConfig({
   base: `${baseUrl}/`,
-  plugins: [jscc({ values: { _LOCALES_URL: baseUrl, _DEBUG: 1 } })],
+  plugins: [jscc({ values: { _LOCALES_URL: baseUrl, _BUILD_ID: buildTimestamp, _DEBUG: 1 } })],
   build: {
     emptyOutDir: false,
     cssCodeSplit: false,
@@ -341,9 +437,11 @@ const mainConfig = defineConfig({
     viteStaticCopy({ targets: copyCommands }),
     injectInitToBody(),
     injectThemeCssLinks(themeAssets),
+    brandAssets(),
     generateSpatialLayout(),
+    emitJqueryFallback(),
     hotReloadSpatial(),
-    jscc({ values: { _LOCALES_URL: baseUrl, _DEBUG: 1 } }),
+    jscc({ values: { _LOCALES_URL: baseUrl, _BUILD_ID: buildTimestamp, _DEBUG: 1 } }),
     //VitePluginRadar({ analytics: { id: settings.analytics.googleId } }),
   ],
   build: {
